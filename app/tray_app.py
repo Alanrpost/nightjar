@@ -63,10 +63,15 @@ from .stats import fetch_traffic, format_bytes, format_duration
 from .profile_parser import Profile, ProfileParseError, looks_like_profile_uri, parse_profile_uri
 
 APP_NAME = "Nightjar"
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.4.4"
 
 STATUS_TICK_MS = 1000
 RECONNECT_DELAYS_MS = [3000, 6000, 12000, 24000, 30000]
+# A reconnected tunnel has to stay up this long before the outage counts as
+# over: only then do the backoff and the "dropped" notification re-arm. A
+# flapping link otherwise restarts the shortest delay and a fresh pair of
+# toasts every few seconds, burying the tray icon under notifications.
+STABLE_CONNECTION_MS = 30000
 
 KEBAB_ICON_SIZE = QSize(24, 24)
 PASTE_ICON_SIZE = QSize(20, 20)
@@ -600,6 +605,15 @@ class MainWindow(QMainWindow):
         self.reconnect_timer = QTimer(self)
         self.reconnect_timer.setSingleShot(True)
         self.reconnect_timer.timeout.connect(self._reconnect_tick)
+
+        # True from the first "dropped" toast of an outage until the tunnel has
+        # been stable for STABLE_CONNECTION_MS (or the user acts), so one outage
+        # shows one "dropped" and one "reconnected", however much it flaps.
+        self._outage_notified = False
+        self._reconnect_notified = False
+        self.stable_timer = QTimer(self)
+        self.stable_timer.setSingleShot(True)
+        self.stable_timer.timeout.connect(self._on_connection_stable)
 
         self._add_menu_buttons: list[QPushButton] = []
         self._add_menu_action_specs: list[tuple] = []
@@ -1252,10 +1266,13 @@ class MainWindow(QMainWindow):
             return
 
         self.reconnect_timer.stop()
-        self.reconnect_attempt = 0
+        self._reset_outage_state()
         self._do_connect(profile, manual=True)
 
     def _do_connect(self, profile: Profile, manual: bool) -> bool:
+        # A reconnect announces itself with its own "reconnected" toast (once
+        # per outage), so it must not also pop a "connected" one.
+        is_reconnect = not manual and self.pending_reconnect_profile_name is not None
         self._set_status(connected=False, connecting=True)
 
         if self.manager.is_running:
@@ -1278,17 +1295,32 @@ class MainWindow(QMainWindow):
         self.active_profile_name = profile.name
         self.connected_since = time.monotonic()
         self.kill_switch_active = False
-        self.reconnect_attempt = 0
+        # reconnect_attempt is deliberately not reset here: sing-box starting is
+        # not the link being back. _on_connection_stable resets it once the
+        # tunnel has actually held, so a flapping link keeps backing off.
         self.pending_reconnect_profile_name = None
         self.settings.last_active_profile = profile.name
         settings.save_settings(self.settings)
         self._set_status(connected=True)
         self._start_exit_ip_lookup()
-        self.tray.showMessage(
-            APP_NAME, t("tray_msg_connected", name=profile.name),
-            QSystemTrayIcon.MessageIcon.Information, 4000,
-        )
+        self.stable_timer.start(STABLE_CONNECTION_MS)
+        if not is_reconnect:
+            self.tray.showMessage(
+                APP_NAME, t("tray_msg_connected", name=profile.name),
+                QSystemTrayIcon.MessageIcon.Information, 4000,
+            )
         return True
+
+    def _reset_outage_state(self) -> None:
+        self.stable_timer.stop()
+        self.reconnect_attempt = 0
+        self._outage_notified = False
+        self._reconnect_notified = False
+
+    def _on_connection_stable(self) -> None:
+        if self.active_profile_name is None:
+            return
+        self._reset_outage_state()
 
     def _start_exit_ip_lookup(self) -> None:
         self._ip_lookup_generation += 1
@@ -1340,7 +1372,7 @@ class MainWindow(QMainWindow):
     def disconnect(self) -> None:
         self.reconnect_timer.stop()
         self.pending_reconnect_profile_name = None
-        self.reconnect_attempt = 0
+        self._reset_outage_state()
         self.kill_switch_active = False
         self.manager.stop()
         self.active_profile_name = None
@@ -1658,6 +1690,7 @@ class MainWindow(QMainWindow):
         crashed_profile_name = self.active_profile_name or self.pending_reconnect_profile_name
         self.active_profile_name = None
         self.connected_since = None
+        self.stable_timer.stop()
 
         if not was_real_tunnel and not self.kill_switch_active:
             # The block-all session itself died with nothing to reconnect to.
@@ -1672,13 +1705,15 @@ class MainWindow(QMainWindow):
         self.pending_reconnect_profile_name = crashed_profile_name
         self._engage_kill_switch_if_enabled()
         self._set_status(connected=False, error=True, kill_switch=self.kill_switch_active)
-        self.tray.showMessage(
-            APP_NAME,
-            t("tray_msg_dropped")
-            + (t("tray_msg_dropped_killswitch_suffix") if self.kill_switch_active else ""),
-            QSystemTrayIcon.MessageIcon.Warning,
-            5000,
-        )
+        if not self._outage_notified:
+            self._outage_notified = True
+            self.tray.showMessage(
+                APP_NAME,
+                t("tray_msg_dropped")
+                + (t("tray_msg_dropped_killswitch_suffix") if self.kill_switch_active else ""),
+                QSystemTrayIcon.MessageIcon.Warning,
+                5000,
+            )
         self._schedule_reconnect()
 
     def _schedule_reconnect(self) -> None:
@@ -1696,6 +1731,9 @@ class MainWindow(QMainWindow):
             return
 
         if self._do_connect(profile, manual=False):
+            if self._reconnect_notified:
+                return
+            self._reconnect_notified = True
             self.tray.showMessage(
                 APP_NAME, t("tray_msg_reconnected", name=profile.name),
                 QSystemTrayIcon.MessageIcon.Information, 4000,
