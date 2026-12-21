@@ -121,6 +121,35 @@ def test_unknown_domain_is_not_expanded():
     assert domain_rules["domain_suffix"] == ["mysite.example"]
 
 
+def test_ip_addresses_get_their_own_ip_cidr_rule():
+    config = build_config(
+        PROFILE,
+        split_tunnel_mode="exclude",
+        excluded_domains=["example.org", "193.232.89.36", "10.0.0.0/8"],
+    )
+    rules = config["route"]["rules"]
+    assert [r for r in rules if "domain_suffix" in r] == [
+        {"domain_suffix": ["example.org"], "action": "route", "outbound": "direct"}
+    ]
+    assert [r for r in rules if "ip_cidr" in r] == [
+        {"ip_cidr": ["193.232.89.36/32", "10.0.0.0/8"], "action": "route", "outbound": "direct"}
+    ]
+
+
+def test_only_ips_means_no_domain_rule_and_no_dns_rule():
+    config = build_config(PROFILE, split_tunnel_mode="include", excluded_domains=["1.2.3.4"])
+    assert all("domain_suffix" not in r for r in config["route"]["rules"])
+    assert config["dns"]["rules"] == []
+    assert [r for r in config["route"]["rules"] if "ip_cidr" in r] == [
+        {"ip_cidr": ["1.2.3.4/32"], "action": "route", "outbound": "proxy"}
+    ]
+
+
+def test_blockall_include_mode_blocks_listed_ips():
+    config = build_blockall_config(split_tunnel_mode="include", excluded_domains=["1.2.3.4"])
+    assert {"ip_cidr": ["1.2.3.4/32"], "action": "route", "outbound": "block"} in config["route"]["rules"]
+
+
 def test_blockall_also_expands_known_sites():
     config = build_blockall_config(split_tunnel_mode="include", excluded_domains=["youtube.com"])
     domain_rules = [r for r in config["route"]["rules"] if "domain_suffix" in r][0]

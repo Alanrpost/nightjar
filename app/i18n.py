@@ -284,8 +284,8 @@ _STRINGS: dict[str, dict[str, str]] = {
     },
     "split_tunnel_apps_label": {"ru": "Приложения (через запятую)", "en": "Apps (comma-separated)"},
     "split_tunnel_domains_label": {
-        "ru": "Сайты (через запятую, например youtube.com)",
-        "en": "Sites (comma-separated, e.g. youtube.com)",
+        "ru": "Сайты и IP-адреса (через запятую, например youtube.com, 1.2.3.4)",
+        "en": "Sites and IP addresses (comma-separated, e.g. youtube.com, 1.2.3.4)",
     },
     "split_tunnel_pick_btn": {
         "ru": "Выбрать из процессов", "en": "Pick from running processes",

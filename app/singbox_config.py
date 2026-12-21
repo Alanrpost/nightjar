@@ -5,6 +5,7 @@ on profile.protocol."""
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import tempfile
 from pathlib import Path
@@ -30,6 +31,22 @@ _KNOWN_DOMAIN_BUNDLES: dict[str, tuple[str, ...]] = {
     "spotify.com": ("scdn.co",),
     "telegram.org": ("t.me", "telesco.pe"),
 }
+
+
+def _split_hosts(entries: list[str] | None) -> tuple[list[str], list[str]]:
+    """Split the user's "domains" list into real domains and IP addresses/CIDRs.
+
+    A bare IP never matches a domain_suffix rule (and non-HTTP traffic such as
+    SSH has no domain to sniff at all), so IPs need their own ip_cidr rule.
+    A single address becomes /32 (or /128 for IPv6)."""
+    domains: list[str] = []
+    cidrs: list[str] = []
+    for entry in entries or []:
+        try:
+            cidrs.append(str(ipaddress.ip_network(entry.strip(), strict=False)))
+        except ValueError:
+            domains.append(entry)
+    return domains, cidrs
 
 
 def _expand_known_domains(domains: list[str]) -> list[str]:
@@ -280,10 +297,13 @@ def _build_route_rules(
         {"protocol": "dns", "action": "hijack-dns"},
     ]
     outbound = "direct" if split_tunnel_mode != "include" else "proxy"
+    domains, cidrs = _split_hosts(domains)
     if processes:
         rules.append({"process_name": list(processes), "action": "route", "outbound": outbound})
     if domains:
         rules.append({"domain_suffix": list(domains), "action": "route", "outbound": outbound})
+    if cidrs:
+        rules.append({"ip_cidr": cidrs, "action": "route", "outbound": outbound})
     return rules
 
 
@@ -297,6 +317,7 @@ def _build_dns_rules(
     # actually goes.
     if split_tunnel_mode != "include":
         return []
+    domains, _ = _split_hosts(domains)  # IPs need no DNS
     rules = []
     if processes:
         rules.append({"process_name": list(processes), "server": "proxy-dns"})
@@ -328,11 +349,14 @@ def build_blockall_config(
             rules.append(
                 {"process_name": list(excluded_processes), "action": "route", "outbound": "block"}
             )
-        if excluded_domains:
+        domains, cidrs = _split_hosts(excluded_domains)
+        if domains:
             rules.append(
-                {"domain_suffix": list(excluded_domains), "action": "route", "outbound": "block"}
+                {"domain_suffix": list(domains), "action": "route", "outbound": "block"}
             )
-        route = {"auto_detect_interface": True, "final": "direct", "rules": rules}
+        if cidrs:
+            rules.append({"ip_cidr": cidrs, "action": "route", "outbound": "block"})
+        route ={"auto_detect_interface": True, "final": "direct", "rules": rules}
     else:
         outbounds = [{"type": "block", "tag": "block"}]
         route = {"auto_detect_interface": True, "final": "block"}
