@@ -67,9 +67,9 @@ def test_bracket_and_parenthesis_end_the_head():
 
 
 def test_unspaced_dash_is_not_a_separator():
-    # No separator, so pass 2 groups by first word; "Wi-Fi" must stay whole.
+    # The trailing number is a server index, and "Wi-Fi" must stay whole.
     groups = group_profiles(_profiles("Wi-Fi Node 1", "Wi-Fi Node 2"))
-    assert _summary(groups) == [("Wi-Fi", ["Wi-Fi Node 1", "Wi-Fi Node 2"])]
+    assert _summary(groups) == [("Wi-Fi Node", ["Wi-Fi Node 1", "Wi-Fi Node 2"])]
 
 
 def test_second_pass_groups_by_first_word():
@@ -127,8 +127,9 @@ def test_group_order_is_first_appearance_and_catch_all_is_last():
             "Zeta Node B",
         )
     )
-    # No separators here, so pass 2 groups by first word.
-    assert [g.title for g in groups] == ["Zeta", "Alpha", ""]
+    # "Zeta Node A/B" differ in their last word, so pass 2 groups them by first
+    # word; "Alpha Node 1/2" only differ in a trailing number.
+    assert [g.title for g in groups] == ["Zeta", "Alpha Node", ""]
     assert [p.name for p in groups[2].profiles] == ["Solo"]
 
 
@@ -209,3 +210,28 @@ def test_ancestor_keys_path_to_profile():
 def test_ancestor_keys_for_top_level_profile_without_source():
     nodes = build_groups(_profiles("LTE Авто - A", "LTE Авто - B"))
     assert ancestor_keys(nodes, "LTE Авто - A") == ("lte авто",)
+
+
+def test_numbered_servers_of_one_region_share_a_group():
+    names = (
+        "DE 🎮 ⚡ ⭐ Германия",
+        "DE 🎮 ⚡ ⭐ Германия (Мост)",
+        "DE 🎮 ⚡ ⭐ Германия | Hysteria2",
+        "DE 🎮 ⚡ ⭐ Германия #2",
+        "DE 🎮 ⚡ ⭐ Германия #2 | Hysteria2",
+        "PL 🎮 ⚡ ⭐ Польша #3",
+        "PL 🎮 ⚡ ⭐ Польша",
+    )
+    groups = group_profiles(_profiles(*names))
+    assert [(g.title, len(g.profiles)) for g in groups] == [("Германия", 5), ("Польша", 2)]
+
+
+def test_name_that_is_only_a_number_is_kept():
+    groups = group_profiles(_profiles("2", "2"))
+    assert groups[0].title == "2"
+
+
+def test_all_profiles_collects_nested_groups():
+    profiles = _sourced(SUB_A, "LTE Авто - A", "LTE Авто - B", "Solo A")
+    node = build_groups(profiles)[0]
+    assert sorted(p.name for p in node.all_profiles()) == ["LTE Авто - A", "LTE Авто - B", "Solo A"]

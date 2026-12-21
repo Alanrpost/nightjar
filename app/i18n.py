@@ -38,6 +38,22 @@ _STRINGS: dict[str, dict[str, str]] = {
     "kebab_delete": {"ru": "Удалить", "en": "Delete"},
     "group_other": {"ru": "Прочее", "en": "Other"},
     "group_manual": {"ru": "Вручную", "en": "Manual"},
+    "kebab_delete_group": {"ru": "Удалить группу", "en": "Delete group"},
+    "dlg_delete_group_title": {"ru": "Удалить группу", "en": "Delete group"},
+    "dlg_delete_group_body": {
+        "ru": "Удалить группу «{name}» и все серверы в ней ({count})?",
+        "en": "Delete the group “{name}” and all its servers ({count})?",
+    },
+    "dlg_delete_group_subscription_note": {
+        "ru": "Серверы из подписки вернутся, если нажать «Обновить».",
+        "en": "Servers from a subscription come back when you press “Refresh”.",
+    },
+    "dlg_delete_subscription_body": {
+        "ru": "Удалить подписку «{name}» и все её серверы ({count})?\n\n"
+              "Кнопка «Обновить» её больше не вернёт.",
+        "en": "Delete the subscription “{name}” and all its servers ({count})?\n\n"
+              "“Refresh” will no longer bring it back.",
+    },
     "profile_search_placeholder": {"ru": "Поиск серверов", "en": "Search servers"},
     "btn_collapse_all": {"ru": "Свернуть все", "en": "Collapse all"},
     "btn_expand_all": {"ru": "Развернуть все", "en": "Expand all"},

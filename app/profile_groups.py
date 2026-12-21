@@ -56,6 +56,13 @@ class ProfileGroup:
     def total(self) -> int:
         return len(self.profiles) + sum(child.total for child in self.children)
 
+    def all_profiles(self) -> list[Profile]:
+        """Every profile under this node, nested groups included."""
+        result = list(self.profiles)
+        for child in self.children:
+            result.extend(child.all_profiles())
+        return result
+
 
 # --- name grouping -----------------------------------------------------------
 
@@ -72,9 +79,17 @@ def _drop_country_code(words: list[str]) -> list[str]:
     return words
 
 
+def _drop_trailing_numbers(words: list[str]) -> list[str]:
+    """'Германия #2' and 'Netherlands 01' are the same region as 'Германия' and
+    'Netherlands' - a number at the end is a server index, not part of the group."""
+    while len(words) > 1 and words[-1].isdigit():
+        words = words[:-1]
+    return words
+
+
 def _head_words(name: str) -> list[str]:
     head = _SEPARATOR_RE.split(name, maxsplit=1)[0]
-    return _drop_country_code(_words(head))
+    return _drop_trailing_numbers(_drop_country_code(_words(head)))
 
 
 def _first_word(name: str) -> list[str]:

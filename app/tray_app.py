@@ -43,7 +43,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QRadioButton,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -64,7 +63,7 @@ from .stats import fetch_traffic, format_bytes, format_duration
 from .profile_parser import Profile, ProfileParseError, looks_like_profile_uri, parse_profile_uri
 
 APP_NAME = "Nightjar"
-APP_VERSION = "1.4.8"
+APP_VERSION = "1.4.9"
 
 STATUS_TICK_MS = 1000
 RECONNECT_DELAYS_MS = [3000, 6000, 12000, 24000, 30000]
@@ -417,6 +416,17 @@ QPushButton:hover {{ color: {TEXT_PRIMARY}; }}
 
 INDENT_PER_LEVEL = 14  # px, per nesting level in the server list
 
+# The selected server is marked by a soft fill and a bold name (no radio
+# buttons: a click on the row selects it).
+PROFILE_LIST_STYLESHEET = (
+    # No dotted/white focus rectangle around the clicked row: the fill
+    # already shows which server is selected.
+    "QListWidget { outline: 0; }\n"
+    "QListWidget::item:focus { border: none; outline: none; }\n"
+    "QListWidget::item:hover:!selected { background-color: rgba(255, 255, 255, 0.03); }\n"
+    f"QListWidget::item:selected {{ background-color: {ACCENT_SOFT}; border-radius: 6px; }}"
+)
+
 
 def _group_header_text(title: str, count: int, collapsed: bool) -> str:
     arrow = "\u25B8" if collapsed else "\u25BE"  # ▸ collapsed, ▾ expanded
@@ -436,6 +446,9 @@ class _ListEntry:
     button: QPushButton | None = None  # header only
     profile: Profile | None = None  # profile only
     matches: bool = True  # profile only: passes the search box
+    label: QLabel | None = None  # profile only: the server name, bold when selected
+    row: QWidget | None = None  # profile only: hosts the connect switch when selected
+    dot: QLabel | None = None  # profile only: lit on the server the session uses
 
 
 TOGGLE_TRACK_OFF = "#2A2B31"
@@ -446,14 +459,23 @@ TOGGLE_THUMB_MARGIN = 3.0
 # edge right at the pill's silhouette instead of fading out softly.
 TOGGLE_GLOW_MARGIN = 10.0
 
+# The switch inside a server row: a smaller glow margin, so rows stay as
+# compact as they were (600 servers is a lot of scrolling already).
+ROW_TOGGLE_GLOW_MARGIN = 4.0
+
+SESSION_DOT_SIZE = 8  # px, the dot before the server the session runs on
+
 
 class ToggleSwitch(QPushButton):
     """Compact pill-shaped connect/disconnect switch: a capsule track with a
     sliding thumb, tinted by the current connection state color and animated
     between its off (left) and on (right) positions."""
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, glow_margin: float = TOGGLE_GLOW_MARGIN) -> None:
         super().__init__(parent)
+        # Rows of the server list use a smaller margin (and so a smaller
+        # glow) to stay compact; see ROW_TOGGLE_GLOW_MARGIN.
+        self._glow_margin = glow_margin
         self._state_color = QColor(ACCENT)
         self._on = False
         self._slide = 0.0  # 0 = off/left, 1 = on/right
@@ -478,8 +500,8 @@ class ToggleSwitch(QPushButton):
         # The pinned size includes TOGGLE_GLOW_MARGIN of transparent padding on
         # every side, so the widget's real footprint is bigger than the pill
         # actually painted at its center - see TOGGLE_GLOW_MARGIN above.
-        full_w = TOGGLE_WIDTH + TOGGLE_GLOW_MARGIN * 2
-        full_h = TOGGLE_HEIGHT + TOGGLE_GLOW_MARGIN * 2
+        full_w = TOGGLE_WIDTH + glow_margin * 2
+        full_h = TOGGLE_HEIGHT + glow_margin * 2
         self.setStyleSheet(
             f"QPushButton {{"
             f"    border: none;"
@@ -539,7 +561,9 @@ class ToggleSwitch(QPushButton):
         glow_color = QColor(self._state_color)
         glow_color.setAlpha(round(160 * self._hover_progress))
         self._glow_effect.setColor(glow_color)
-        self._glow_effect.setBlurRadius(14 * self._hover_progress)
+        # The glow must fade out inside the margin, or it is clipped flat.
+        blur = 14 * self._glow_margin / TOGGLE_GLOW_MARGIN
+        self._glow_effect.setBlurRadius(blur * self._hover_progress)
         self.update()
 
     def _build_track_pixmap(self, color: QColor, dpr: float) -> QPixmap:
@@ -550,14 +574,15 @@ class ToggleSwitch(QPushButton):
         _finish_supersampled() (both assume a square). Canvas is the widget's
         full padded size (TOGGLE_GLOW_MARGIN on every side); the pill itself is
         drawn inset by that margin so it lands centered in the widget."""
-        w = TOGGLE_WIDTH + TOGGLE_GLOW_MARGIN * 2
-        h = TOGGLE_HEIGHT + TOGGLE_GLOW_MARGIN * 2
+        margin = self._glow_margin
+        w = TOGGLE_WIDTH + margin * 2
+        h = TOGGLE_HEIGHT + margin * 2
         big = QPixmap(round(w * _ICON_SUPERSAMPLE), round(h * _ICON_SUPERSAMPLE))
         big.fill(Qt.GlobalColor.transparent)
         painter = QPainter(big)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.scale(_ICON_SUPERSAMPLE, _ICON_SUPERSAMPLE)
-        painter.translate(TOGGLE_GLOW_MARGIN, TOGGLE_GLOW_MARGIN)
+        painter.translate(margin, margin)
 
         pill_w, pill_h = TOGGLE_WIDTH, TOGGLE_HEIGHT
         off_color = QColor(TOGGLE_TRACK_OFF)
@@ -643,7 +668,9 @@ class MainWindow(QMainWindow):
 
         self.profiles = profile_store.load_profiles()
         self.active_profile_name: str | None = None
-        self.selected_profile_name: str | None = None
+        # Start on the last server the user connected to; _refresh_profile_list
+        # drops it if that profile no longer exists.
+        self.selected_profile_name: str | None = self.settings.last_active_profile or None
         self.connected_since: float | None = None
         self.kill_switch_active = False
         self.pending_reconnect_profile_name: str | None = None
@@ -730,7 +757,8 @@ class MainWindow(QMainWindow):
         scaled value a moment after the window is first shown - most reliably
         reproduced when launched elevated (UAC "runas")."""
         self._refresh_settings_icon()
-        self.connect_toggle.refresh()
+        if self.connect_toggle is not None:
+            self.connect_toggle.refresh()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
@@ -813,9 +841,13 @@ class MainWindow(QMainWindow):
         self.status_text.setWordWrap(True)
         header_row.addWidget(self.status_text, 1)
 
-        self.connect_toggle = ToggleSwitch()
-        self.connect_toggle.clicked.connect(self._on_connect_button_clicked)
-        header_row.addWidget(self.connect_toggle, 0, Qt.AlignmentFlag.AlignRight)
+        # The connect switch is not up here: it appears in the selected
+        # server's row (see _place_row_toggle).
+        self.connect_toggle: ToggleSwitch | None = None
+        self._toggle_state = (ACCENT, t("status_connect_tooltip"), False, False)
+        # The profile the current session (connecting / connected /
+        # reconnecting / kill switch) belongs to; None when disconnected.
+        self._session_profile_name: str | None = None
 
         layout.addLayout(header_row)
 
@@ -857,7 +889,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(list_tools_row)
 
         self.profile_list = QListWidget()
-        self._row_radios: dict[str, QRadioButton] = {}
+        self.profile_list.setStyleSheet(PROFILE_LIST_STYLESHEET)
+        self.profile_list.itemSelectionChanged.connect(self._on_list_selection_changed)
         self._list_entries: list[_ListEntry] = []
         self._list_flat = False
         layout.addWidget(self.profile_list, 1)
@@ -1087,14 +1120,10 @@ class MainWindow(QMainWindow):
         elif self.selected_profile_name not in {p.name for p in self.profiles}:
             self.selected_profile_name = None
 
+        # The switch sits inside a row that clear() is about to destroy.
+        self.connect_toggle = None
         self.profile_list.clear()
-        self._row_radios = {}
         self._list_entries = []
-        # Fresh exclusive group each rebuild - QButtonGroup itself enforces
-        # single-selection across rows, so unlike the old per-row checkboxes
-        # this no longer needs manual "uncheck every other row" bookkeeping.
-        self._profile_radio_group = QButtonGroup(self.profile_list)
-        self._profile_radio_group.setExclusive(True)
 
         nodes = profile_groups.build_groups(
             self.profiles,
@@ -1108,6 +1137,106 @@ class MainWindow(QMainWindow):
             self._open_group_of_selected_profile(nodes)
         self._render_nodes(nodes, ancestors=(), depth=0)
         self._apply_list_filter()
+        self._sync_list_selection()
+
+    def _sync_list_selection(self) -> None:
+        """Select the row of selected_profile_name (if any), update the marks
+        and scroll it into view. Signals are blocked: this mirrors the state,
+        it is not a user choice."""
+        self.profile_list.blockSignals(True)
+        try:
+            self.profile_list.clearSelection()
+            for entry in self._list_entries:
+                if entry.kind == "profile" and entry.profile.name == self.selected_profile_name:
+                    self.profile_list.setCurrentItem(entry.item)
+                    break
+        finally:
+            self.profile_list.blockSignals(False)
+        self._update_selection_marks()
+        # After the event loop has laid the list out, or scrolling does nothing.
+        QTimer.singleShot(0, self._scroll_to_selected)
+
+    def _scroll_to_selected(self) -> None:
+        for entry in self._list_entries:
+            if entry.kind == "profile" and entry.profile.name == self.selected_profile_name:
+                self.profile_list.scrollToItem(
+                    entry.item, QListWidget.ScrollHint.PositionAtCenter
+                )
+                return
+
+    def _on_list_selection_changed(self) -> None:
+        items = self.profile_list.selectedItems()
+        if not items:
+            return  # keep the last choice (e.g. a Ctrl+click on the selected row)
+        name = items[0].data(Qt.ItemDataRole.UserRole)
+        if name:
+            self.selected_profile_name = name
+        self._update_selection_marks()
+
+    def _update_selection_marks(self) -> None:
+        for entry in self._list_entries:
+            if entry.kind != "profile":
+                continue
+            selected = entry.profile.name == self.selected_profile_name
+            entry.label.setStyleSheet("font-weight: 600;" if selected else "")
+        self._place_row_toggle()
+
+    def _place_row_toggle(self) -> None:
+        """The connect switch lives in the selected server's row, just before
+        its ⋮ button, and moves when the selection does."""
+        entry = next(
+            (
+                e
+                for e in self._list_entries
+                if e.kind == "profile" and e.profile.name == self.selected_profile_name
+            ),
+            None,
+        )
+        if self.connect_toggle is not None:
+            if entry is not None and self.connect_toggle.parent() is entry.row:
+                self._apply_row_toggle_state()
+                return
+            self.connect_toggle.setParent(None)
+            self.connect_toggle.deleteLater()
+            self.connect_toggle = None
+        if entry is None:
+            return
+
+        toggle = ToggleSwitch(glow_margin=ROW_TOGGLE_GLOW_MARGIN)
+        toggle.clicked.connect(self._on_connect_button_clicked)
+        row_layout = entry.row.layout()
+        row_layout.insertWidget(row_layout.count() - 1, toggle)  # before the ⋮ button
+        self.connect_toggle = toggle
+        self._apply_row_toggle_state()
+        toggle.refresh()
+
+    def _apply_row_toggle_state(self) -> None:
+        """The switch shows the session's state only on the session's own
+        server; on any other selected server it is "off" and connects to it."""
+        self._update_session_dots()
+        if self.connect_toggle is None:
+            return
+        color, tooltip, _disconnect_action, on = self._toggle_state
+        if self.selected_profile_name != self._session_profile_name:
+            color, tooltip, on = ACCENT, t("status_connect_tooltip"), False
+        self.connect_toggle.setToolTip(tooltip)
+        self.connect_toggle.set_state(color, on)
+
+    def _update_session_dots(self) -> None:
+        """A small dot marks the server the session runs on, in the state's
+        color (green connected, yellow connecting...), so it stays findable
+        after another server is selected."""
+        color, tooltip, _disconnect_action, on = self._toggle_state
+        for entry in self._list_entries:
+            if entry.kind != "profile" or entry.dot is None:
+                continue
+            lit = on and entry.profile.name == self._session_profile_name
+            if lit:
+                entry.dot.setStyleSheet(
+                    f"background-color: {color}; border-radius: {SESSION_DOT_SIZE // 2}px;"
+                )
+                entry.dot.setToolTip(tooltip)
+            entry.dot.setVisible(lit)
 
     def _open_group_of_selected_profile(self, nodes: list[profile_groups.ProfileGroup]) -> None:
         """The selected profile must never be hidden inside a collapsed group."""
@@ -1162,11 +1291,34 @@ class MainWindow(QMainWindow):
         )
         button.clicked.connect(lambda _checked=False, key=node.key: self._toggle_group(key))
 
+        header = QWidget()
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(0, 0, 4, 0)
+        header_layout.setSpacing(0)
+        header_layout.addWidget(button, 1)
+
+        menu_btn = QPushButton()
+        menu_btn.setStyleSheet(ICON_BUTTON_STYLESHEET)
+        menu_btn.setIcon(
+            QIcon(_draw_themed_icon("kebab_icon.svg", TEXT_MUTED, 18, self.devicePixelRatioF() or 1.0))
+        )
+        menu_btn.setIconSize(QSize(18, 18))
+        menu_btn.setFixedWidth(32)
+        header_menu = QMenu(menu_btn)
+        delete_action = header_menu.addAction(t("kebab_delete_group"))
+        delete_action.triggered.connect(
+            lambda _checked=False, n=node, title=title: self._delete_group(n, title)
+        )
+        menu_btn.clicked.connect(
+            lambda _checked=False, b=menu_btn, m=header_menu: self._exec_button_menu(b, m)
+        )
+        header_layout.addWidget(menu_btn)
+
         item = QListWidgetItem()
         item.setFlags(Qt.ItemFlag.ItemIsEnabled)  # headers are not selectable
         self.profile_list.addItem(item)
-        item.setSizeHint(button.sizeHint())
-        self.profile_list.setItemWidget(item, button)
+        item.setSizeHint(header.sizeHint())
+        self.profile_list.setItemWidget(item, header)
 
         self._list_entries.append(
             _ListEntry(
@@ -1184,24 +1336,31 @@ class MainWindow(QMainWindow):
         self, profile: Profile, ancestors: tuple[str, ...], depth: int
     ) -> None:
         item = QListWidgetItem()
+        item.setData(Qt.ItemDataRole.UserRole, profile.name)
         self.profile_list.addItem(item)
 
         row = QWidget()
         row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(4 + INDENT_PER_LEVEL * depth, 2, 4, 2)
+        row_layout.setContentsMargins(6 + INDENT_PER_LEVEL * depth, 0, 4, 0)
+        row_layout.setSpacing(8)
+        # Every row is tall enough for the connect switch, so selecting a row
+        # (which puts the switch in it) doesn't make the list jump.
+        row.setMinimumHeight(int(TOGGLE_HEIGHT + ROW_TOGGLE_GLOW_MARGIN * 2))
 
-        radio = QRadioButton()
-        radio.setChecked(profile.name == self.selected_profile_name)
-        radio.toggled.connect(
-            lambda checked, name=profile.name: self._on_profile_checked(name, checked)
-        )
-        self._profile_radio_group.addButton(radio)
-        row_layout.addWidget(radio)
+        dot = QLabel()
+        dot.setFixedSize(SESSION_DOT_SIZE, SESSION_DOT_SIZE)
+        # Hidden dots keep their slot, so names line up on every row.
+        dot_policy = dot.sizePolicy()
+        dot_policy.setRetainSizeWhenHidden(True)
+        dot.setSizePolicy(dot_policy)
+        dot.setVisible(False)
+        row_layout.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
         label_text = f"{profile.name}  ({profile.host}:{profile.port})"
         if profile.raw_config.strip():
             label_text += "  [JSON]"
-        row_layout.addWidget(QLabel(label_text), 1)
+        label = QLabel(label_text)
+        row_layout.addWidget(label, 1)
 
         menu_btn = QPushButton()
         menu_btn.setStyleSheet(ICON_BUTTON_STYLESHEET)
@@ -1230,12 +1389,21 @@ class MainWindow(QMainWindow):
         )
         row_layout.addWidget(menu_btn)
 
-        self._row_radios[profile.name] = radio
-        item.setSizeHint(row.sizeHint())
+        # sizeHint() ignores setMinimumHeight(): without expandedTo() the item
+        # was shorter than the switch, which then hung below the row's fill.
+        item.setSizeHint(row.sizeHint().expandedTo(row.minimumSize()))
         self.profile_list.setItemWidget(item, row)
 
         self._list_entries.append(
-            _ListEntry(kind="profile", ancestors=ancestors, item=item, profile=profile)
+            _ListEntry(
+                kind="profile",
+                ancestors=ancestors,
+                item=item,
+                profile=profile,
+                label=label,
+                row=row,
+                dot=dot,
+            )
         )
 
     def _apply_list_filter(self, *_ignored) -> None:
@@ -1289,11 +1457,40 @@ class MainWindow(QMainWindow):
         settings.save_settings(self.settings)
         self._apply_list_filter()
 
-    def _on_profile_checked(self, name: str, checked: bool) -> None:
-        # The radio group is exclusive, so a row becoming checked already means
-        # every other row was just unchecked - nothing more to do here.
-        if checked:
-            self.selected_profile_name = name
+    def _delete_group(self, node: profile_groups.ProfileGroup, title: str) -> None:
+        profiles = node.all_profiles()
+        names = {p.name for p in profiles}
+        if not names:
+            return
+
+        if node.kind == profile_groups.KIND_SOURCE:
+            body = t("dlg_delete_subscription_body", name=title, count=len(names))
+        else:
+            body = t("dlg_delete_group_body", name=title, count=len(names))
+            if any(p.source_url for p in profiles):
+                body += "\n\n" + t("dlg_delete_group_subscription_note")
+        confirm = QMessageBox.question(
+            self,
+            t("dlg_delete_group_title"),
+            body,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        if self.active_profile_name in names:
+            self.disconnect()
+        if self.pending_reconnect_profile_name in names:
+            self.reconnect_timer.stop()
+            self.pending_reconnect_profile_name = None
+        self.profiles = profile_store.remove_profiles(names)
+        if self.selected_profile_name in names:
+            self.selected_profile_name = None
+        if node.key in self.settings.collapsed_groups:
+            self.settings.collapsed_groups.remove(node.key)
+            settings.save_settings(self.settings)
+        self._refresh_profile_list()
 
     def _open_json_editor(self, profile_name: str) -> None:
         profile = next((p for p in self.profiles if p.name == profile_name), None)
@@ -1480,7 +1677,12 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_connect_button_clicked(self) -> None:
-        if self._connect_action_is_disconnect:
+        # On the session's own server the switch turns it off; on any other
+        # server it connects there (_do_connect stops the current session).
+        if (
+            self._connect_action_is_disconnect
+            and self.selected_profile_name == self._session_profile_name
+        ):
             self.disconnect()
         else:
             self.connect_selected()
@@ -1499,6 +1701,7 @@ class MainWindow(QMainWindow):
         # A reconnect announces itself with its own "reconnected" toast (once
         # per outage), so it must not also pop a "connected" one.
         is_reconnect = not manual and self.pending_reconnect_profile_name is not None
+        self._session_profile_name = profile.name
         self._set_status(connected=False, connecting=True)
 
         if self.manager.is_running:
@@ -1602,6 +1805,7 @@ class MainWindow(QMainWindow):
         self.kill_switch_active = False
         self.manager.stop()
         self.active_profile_name = None
+        self._session_profile_name = None
         self.connected_since = None
         self._set_status(connected=False)
 
@@ -1836,8 +2040,8 @@ class MainWindow(QMainWindow):
         self, color: str, tooltip: str, disconnect_action: bool, on: bool
     ) -> None:
         self._connect_action_is_disconnect = disconnect_action
-        self.connect_toggle.setToolTip(tooltip)
-        self.connect_toggle.set_state(color, on)
+        self._toggle_state = (color, tooltip, disconnect_action, on)
+        self._apply_row_toggle_state()
 
     def _set_status(
         self,

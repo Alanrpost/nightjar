@@ -43,6 +43,13 @@ def remove_profile(name: str) -> list[Profile]:
     return profiles
 
 
+def remove_profiles(names: set[str]) -> list[Profile]:
+    """Remove several profiles with a single write (deleting a whole group)."""
+    profiles = [p for p in load_profiles() if p.name not in names]
+    save_profiles(profiles)
+    return profiles
+
+
 def update_profile(original_name: str, new_profile: Profile) -> list[Profile]:
     """Replace the profile that used to be named `original_name` with `new_profile`."""
     profiles = load_profiles()
