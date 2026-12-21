@@ -11,14 +11,27 @@ import hashlib
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 RELEASES_API_URL = "https://api.github.com/repos/Alanrpost/nightjar/releases/latest"
+# Fallback when the API refuses: GitHub's API allows only 60 anonymous
+# requests an hour per IP, and every client behind one VPN server shares that
+# server's IP. The plain website has no such limit: /releases/latest
+# redirects to /releases/tag/<tag>, and assets download by a fixed URL.
+RELEASES_WEB_LATEST_URL = "https://github.com/Alanrpost/nightjar/releases/latest"
+RELEASE_ASSET_URL = "https://github.com/Alanrpost/nightjar/releases/download/{tag}/{name}"
+INSTALLER_ASSET_NAME = "Nightjar-Setup.exe"
+# Published next to the installer ("<sha256>  Nightjar-Setup.exe"), so the
+# fallback path can still verify the download.
+CHECKSUM_ASSET_NAME = INSTALLER_ASSET_NAME + ".sha256"
 USER_AGENT = "Nightjar-updater"
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_TAG_IN_PATH_RE = re.compile(r"/releases/tag/([^/]+)/?$")
+_VERSION_TAG_RE = re.compile(r"^[vV]?\d+(?:\.\d+)*$")
 
 
 class UpdateError(Exception):
@@ -62,7 +75,10 @@ def check_for_update(current_version: str, timeout: float = 5.0) -> UpdateInfo |
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = json.load(response)
     except (urllib.error.URLError, OSError, TimeoutError, ValueError):
-        return None
+        # Rate limit (403/429), API outage... - ask the website instead.
+        return _check_via_website(current_version, timeout)
+    if not isinstance(data, dict) or not data.get("tag_name"):
+        return _check_via_website(current_version, timeout)
 
     latest_version = str(data.get("tag_name", "")).strip()
     if not latest_version or _version_tuple(latest_version) <= _version_tuple(current_version):
@@ -80,6 +96,51 @@ def check_for_update(current_version: str, timeout: float = 5.0) -> UpdateInfo |
 
     return UpdateInfo(
         version=latest_version.lstrip("vV"), download_url=download_url, sha256=sha256
+    )
+
+
+def _latest_tag_from_website(timeout: float) -> str:
+    """The tag /releases/latest redirects to, or '' if that fails. A HEAD
+    request: only the final URL matters, not the page."""
+    request = urllib.request.Request(
+        RELEASES_WEB_LATEST_URL, headers={"User-Agent": USER_AGENT}, method="HEAD"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            final_url = response.geturl()
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return ""
+    match = _TAG_IN_PATH_RE.search(urllib.parse.urlsplit(final_url or "").path)
+    if not match:
+        return ""
+    tag = urllib.parse.unquote(match.group(1))
+    return tag if _VERSION_TAG_RE.match(tag) else ""
+
+
+def _checksum_from_website(tag: str, timeout: float) -> str:
+    """SHA-256 from the release's checksum file, or '' if it's missing or
+    malformed (then the download is checked by length only, as when the API
+    gives no digest)."""
+    url = RELEASE_ASSET_URL.format(tag=tag, name=CHECKSUM_ASSET_NAME)
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            text = response.read(4096).decode("ascii", errors="replace")
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return ""
+    words = text.split()
+    digest = words[0].lower() if words else ""
+    return digest if _SHA256_HEX_RE.match(digest) else ""
+
+
+def _check_via_website(current_version: str, timeout: float) -> UpdateInfo | None:
+    tag = _latest_tag_from_website(timeout)
+    if not tag or _version_tuple(tag) <= _version_tuple(current_version):
+        return None
+    return UpdateInfo(
+        version=tag.lstrip("vV"),
+        download_url=RELEASE_ASSET_URL.format(tag=tag, name=INSTALLER_ASSET_NAME),
+        sha256=_checksum_from_website(tag, timeout),
     )
 
 

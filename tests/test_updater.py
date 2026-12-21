@@ -193,3 +193,124 @@ def test_download_without_digest_still_succeeds(tmp_path, monkeypatch):
     dest = tmp_path / "setup.exe"
     updater.download_installer("https://example.com/setup.exe", dest, expected_sha256="")
     assert dest.read_bytes() == INSTALLER
+
+
+# --- website fallback (API rate-limited) -------------------------------------
+
+import urllib.error  # noqa: E402
+
+
+class _WebResponse:
+    def __init__(self, final_url: str = "", body: bytes = b""):
+        self._final_url = final_url
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def geturl(self):
+        return self._final_url
+
+    def read(self, size=-1):
+        return self._body if size < 0 else self._body[:size]
+
+
+def _rate_limited_api(latest_url: str, checksum_body: bytes | None, seen: list | None = None):
+    """urlopen stand-in: the API answers 403, the website answers."""
+
+    def fake_urlopen(request, timeout=None):
+        url = request.full_url
+        if seen is not None:
+            seen.append((request.get_method(), url))
+        if url == updater.RELEASES_API_URL:
+            raise urllib.error.HTTPError(url, 403, "rate limit exceeded", {}, None)
+        if url == updater.RELEASES_WEB_LATEST_URL:
+            return _WebResponse(final_url=latest_url)
+        if url.endswith(updater.CHECKSUM_ASSET_NAME):
+            if checksum_body is None:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            return _WebResponse(body=checksum_body)
+        raise AssertionError(f"unexpected request {url}")
+
+    return fake_urlopen
+
+
+def test_rate_limited_api_falls_back_to_website(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        updater.urllib.request, "urlopen",
+        _rate_limited_api(
+            "https://github.com/Alanrpost/nightjar/releases/tag/v9.0.1",
+            f"{INSTALLER_SHA}  Nightjar-Setup.exe\n".encode(),
+            seen,
+        ),
+    )
+    info = updater.check_for_update("1.4.10")
+    assert info is not None
+    assert info.version == "9.0.1"
+    assert info.download_url == (
+        "https://github.com/Alanrpost/nightjar/releases/download/v9.0.1/Nightjar-Setup.exe"
+    )
+    assert info.sha256 == INSTALLER_SHA
+    # Only the redirect matters, so the page itself is not downloaded.
+    assert ("HEAD", updater.RELEASES_WEB_LATEST_URL) in seen
+
+
+def test_website_fallback_up_to_date(monkeypatch):
+    monkeypatch.setattr(
+        updater.urllib.request, "urlopen",
+        _rate_limited_api("https://github.com/Alanrpost/nightjar/releases/tag/v1.4.10", None),
+    )
+    assert updater.check_for_update("1.4.10") is None
+    assert updater.check_for_update("1.4.11") is None
+
+
+def test_website_fallback_without_checksum_file(monkeypatch):
+    monkeypatch.setattr(
+        updater.urllib.request, "urlopen",
+        _rate_limited_api("https://github.com/Alanrpost/nightjar/releases/tag/v1.5.0", None),
+    )
+    info = updater.check_for_update("1.4.10")
+    assert info is not None and info.version == "1.5.0"
+    assert info.sha256 == ""  # length-only check, as with a missing API digest
+
+
+def test_website_fallback_ignores_garbage_checksum(monkeypatch):
+    monkeypatch.setattr(
+        updater.urllib.request, "urlopen",
+        _rate_limited_api(
+            "https://github.com/Alanrpost/nightjar/releases/tag/v1.5.0", b"<html>Not here</html>"
+        ),
+    )
+    assert updater.check_for_update("1.4.10").sha256 == ""
+
+
+@pytest.mark.parametrize(
+    "final_url",
+    [
+        "https://github.com/Alanrpost/nightjar/releases",  # no releases yet
+        "https://github.com/login?return_to=/releases/latest",
+        "https://github.com/Alanrpost/nightjar/releases/tag/nightly-build",
+        "https://github.com/Alanrpost/nightjar/releases/tag/v1.5.0%2F..%2Fevil",
+    ],
+)
+def test_website_fallback_rejects_unexpected_redirects(monkeypatch, final_url):
+    monkeypatch.setattr(
+        updater.urllib.request, "urlopen", _rate_limited_api(final_url, None)
+    )
+    assert updater.check_for_update("1.4.10") is None
+
+
+def test_api_answer_without_tag_uses_website(monkeypatch):
+    def fake_urlopen(request, timeout=None):
+        if request.full_url == updater.RELEASES_API_URL:
+            return _fake_response(b'{"message": "Not Found"}')
+        if request.full_url == updater.RELEASES_WEB_LATEST_URL:
+            return _WebResponse(final_url="https://github.com/Alanrpost/nightjar/releases/tag/v2.0.0")
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
+    assert updater.check_for_update("1.4.10").version == "2.0.0"

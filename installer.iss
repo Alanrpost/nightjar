@@ -1,5 +1,5 @@
 #define MyAppName "Nightjar"
-#define MyAppVersion "1.4.10"
+#define MyAppVersion "1.4.11"
 #define MyAppPublisher "nastatuhin"
 #define MyAppExeName "Nightjar.exe"
 #define MyAppSourceDir "dist\Nightjar"
