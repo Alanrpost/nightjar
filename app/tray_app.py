@@ -64,7 +64,7 @@ from .stats import fetch_traffic, format_bytes, format_duration
 from .profile_parser import Profile, ProfileParseError, looks_like_profile_uri, parse_profile_uri
 
 APP_NAME = "Nightjar"
-APP_VERSION = "1.4.7"
+APP_VERSION = "1.4.8"
 
 STATUS_TICK_MS = 1000
 RECONNECT_DELAYS_MS = [3000, 6000, 12000, 24000, 30000]
@@ -79,6 +79,18 @@ PASTE_ICON_SIZE = QSize(20, 20)
 SPEED_ICON_SIZE = QSize(20, 20)
 QR_ICON_SIZE = QSize(20, 20)
 SPLIT_TUNNEL_ICON_SIZE = QSize(20, 20)
+
+
+def _read_file_tail(path, max_bytes: int) -> bytes:
+    """Last max_bytes of a file; b'' if it doesn't exist."""
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return b""
+    with open(path, "rb") as src:
+        if size > max_bytes:
+            src.seek(size - max_bytes)
+        return src.read()
 
 
 def _speed_test_idle_text() -> str:
@@ -1763,15 +1775,14 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            # Only the recent tail - sing-box.log accumulates across every run
-            # this app has ever made (can reach hundreds of MB), and what's
-            # useful for diagnosing "what's wrong right now" is the last bit of
-            # activity, not the whole history.
-            size = log_path.stat().st_size
-            with open(log_path, "rb") as src:
-                if size > LOG_EXPORT_TAIL_BYTES:
-                    src.seek(size - LOG_EXPORT_TAIL_BYTES)
-                data = src.read()
+            # Only the recent tail - what's useful for diagnosing "what's wrong
+            # right now" is the last bit of activity, not the whole history.
+            # Right after a rotation the current log is nearly empty, so the
+            # tail is taken across the previous log (.1) and the current one.
+            data = b""
+            for part in (paths.log_backup_file(), log_path):
+                data += _read_file_tail(part, LOG_EXPORT_TAIL_BYTES)
+            data = data[-LOG_EXPORT_TAIL_BYTES:]
             with open(dest, "wb") as out:
                 out.write(data)
         except OSError as exc:
@@ -1994,7 +2005,9 @@ class MainWindow(QMainWindow):
     def _run_update_download(self, info: updater.UpdateInfo) -> None:
         dest_path = paths.update_installer_path(info.version)
         try:
-            updater.download_installer(info.download_url, dest_path)
+            updater.download_installer(
+                info.download_url, dest_path, expected_sha256=info.sha256
+            )
             self.update_download_result.emit((dest_path, None))
         except updater.UpdateError as exc:
             self.update_download_result.emit((None, str(exc)))

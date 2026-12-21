@@ -36,7 +36,7 @@ def test_fetch_subscription_profiles_parses_base64_body(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             return blob
 
     monkeypatch.setattr(subscription.urllib.request, "urlopen", lambda *a, **k: FakeResponse())
@@ -60,7 +60,7 @@ def test_fetch_subscription_profiles_parses_plain_list_body(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             return links.encode()
 
     monkeypatch.setattr(subscription.urllib.request, "urlopen", lambda *a, **k: FakeResponse())
@@ -77,7 +77,7 @@ def test_fetch_subscription_profiles_raises_when_empty(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             return b"nothing useful here"
 
     monkeypatch.setattr(subscription.urllib.request, "urlopen", lambda *a, **k: FakeResponse())
@@ -93,4 +93,23 @@ def test_fetch_subscription_profiles_wraps_network_errors(monkeypatch):
     monkeypatch.setattr(subscription.urllib.request, "urlopen", raise_error)
 
     with pytest.raises(subscription.SubscriptionError):
+        subscription.fetch_subscription_profiles("https://sub.example.com/sub/xyz")
+
+
+def test_fetch_subscription_profiles_rejects_oversized_body(monkeypatch):
+    huge = b"vless://" + b"x" * subscription.MAX_SUBSCRIPTION_BYTES
+
+    class HugeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            return huge if size < 0 else huge[:size]
+
+    monkeypatch.setattr(subscription.urllib.request, "urlopen", lambda *a, **k: HugeResponse())
+
+    with pytest.raises(subscription.SubscriptionError, match="too large"):
         subscription.fetch_subscription_profiles("https://sub.example.com/sub/xyz")

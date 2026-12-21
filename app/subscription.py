@@ -14,6 +14,9 @@ from urllib.parse import urlparse
 from .profile_parser import Profile, ProfileParseError, looks_like_profile_uri, parse_profile_uri
 
 USER_AGENT = "Nightjar-subscription-client"
+# A subscription with hundreds of servers is a few hundred KB; anything far
+# bigger is not a subscription, and reading it whole would just eat memory.
+MAX_SUBSCRIPTION_BYTES = 5 * 1024 * 1024
 
 
 class SubscriptionError(Exception):
@@ -51,9 +54,14 @@ def fetch_subscription_profiles(url: str, timeout: float = 10.0) -> list[Profile
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
+            raw = response.read(MAX_SUBSCRIPTION_BYTES + 1)
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         raise SubscriptionError(f"Failed to download subscription: {exc}") from exc
+
+    if len(raw) > MAX_SUBSCRIPTION_BYTES:
+        raise SubscriptionError(
+            f"Subscription is too large (over {MAX_SUBSCRIPTION_BYTES // (1024 * 1024)} MB)"
+        )
 
     decoded = _decode_subscription_body(raw.decode("utf-8", errors="ignore"))
 

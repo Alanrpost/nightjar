@@ -52,5 +52,10 @@ def log_file() -> Path:
     return app_data_dir() / "singbox.log"
 
 
+def log_backup_file() -> Path:
+    """The previous log, kept by rotation (see singbox_manager.rotate_log_if_large)."""
+    return app_data_dir() / "singbox.log.1"
+
+
 def update_installer_path(version: str) -> Path:
     return app_data_dir() / f"Nightjar-Setup-{version}.exe"

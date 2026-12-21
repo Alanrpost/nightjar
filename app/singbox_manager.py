@@ -17,6 +17,36 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
 GRACEFUL_STOP_TIMEOUT = 6.0
 
+LOG_ROTATE_BYTES = 20 * 1024 * 1024
+LOG_KEEP_BYTES = 5 * 1024 * 1024
+
+
+def rotate_log_if_large(
+    log_path: Path,
+    backup_path: Path,
+    max_bytes: int = LOG_ROTATE_BYTES,
+    keep_bytes: int = LOG_KEEP_BYTES,
+) -> None:
+    """sing-box logs every connection at info level, so the log used to grow
+    without bound (users reached several GB). If it is over max_bytes, keep its
+    last keep_bytes - starting at a whole line - in backup_path and start the
+    log afresh. Never raises: log housekeeping must not stop a connection."""
+    try:
+        size = log_path.stat().st_size
+        if size <= max_bytes:
+            return
+        with log_path.open("rb") as src:
+            src.seek(max(0, size - keep_bytes))
+            tail = src.read()
+        newline = tail.find(b"\n")
+        if newline != -1:
+            tail = tail[newline + 1 :]
+        backup_path.write_bytes(tail)
+        with log_path.open("wb"):
+            pass  # truncate
+    except OSError:
+        pass
+
 
 class SingBoxManager:
     """Owns a single sing-box.exe subprocess at a time."""
@@ -78,6 +108,12 @@ class SingBoxManager:
                 f"sing-box.exe not found at {exe}. See README for setup instructions."
             )
 
+        # After a crash (as opposed to stop()) the previous run's handle is
+        # still open - close it before rotating and reopening the log.
+        if self._log_handle:
+            self._log_handle.close()
+            self._log_handle = None
+        rotate_log_if_large(paths.log_file(), paths.log_backup_file())
         self._log_handle = open(paths.log_file(), "a", encoding="utf-8")
         self._log_handle.write(f"\n--- starting sing-box: {label} ---\n")
         self._log_handle.flush()
