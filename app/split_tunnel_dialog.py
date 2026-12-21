@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from .i18n import t
 from .process_picker_dialog import ProcessPickerDialog
+from .singbox_config import normalize_domain
 
 
 class SplitTunnelDialog(QDialog):
@@ -92,7 +93,12 @@ class SplitTunnelDialog(QDialog):
         return result
 
     def result_domains(self) -> list[str]:
-        return [d.strip().lower() for d in self.domains_edit.text().split(",") if d.strip()]
+        domains: list[str] = []
+        for raw in self.domains_edit.text().split(","):
+            host = normalize_domain(raw)
+            if host and host not in domains:
+                domains.append(host)
+        return domains
 
     def result_mode(self) -> str:
         return "include" if self.include_radio.isChecked() else "exclude"

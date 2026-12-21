@@ -36,6 +36,17 @@ _STRINGS: dict[str, dict[str, str]] = {
     "kebab_edit_json": {"ru": "Редактировать JSON", "en": "Edit JSON"},
     "kebab_edit_profile": {"ru": "Редактировать профиль", "en": "Edit profile"},
     "kebab_delete": {"ru": "Удалить", "en": "Delete"},
+    "group_other": {"ru": "Прочее", "en": "Other"},
+    "group_manual": {"ru": "Вручную", "en": "Manual"},
+    "profile_search_placeholder": {"ru": "Поиск серверов", "en": "Search servers"},
+    "btn_collapse_all": {"ru": "Свернуть все", "en": "Collapse all"},
+    "btn_expand_all": {"ru": "Развернуть все", "en": "Expand all"},
+    "group_profiles_label": {
+        "ru": "Группировать серверы по названию", "en": "Group servers by name",
+    },
+    "group_by_source_label": {
+        "ru": "Группировать по подписке", "en": "Group by subscription",
+    },
 
     # --- settings page ---
     "settings_title": {"ru": "Настройки", "en": "Settings"},

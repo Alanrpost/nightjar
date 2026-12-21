@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGraphicsDropShadowEffect,
     QListWidget,
+    QLineEdit,
     QListWidgetItem,
     QMainWindow,
     QMenu,
@@ -51,7 +52,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
 )
 
-from . import autostart, geoip, i18n, paths, profile_store, settings, subscription, updater
+from . import autostart, geoip, i18n, paths, profile_groups, profile_store, settings, subscription, updater
 from .i18n import t
 from .edit_profile_dialog import EditProfileDialog
 from .json_edit_dialog import JsonEditDialog
@@ -386,6 +387,43 @@ def _lerp_color(a: QColor, b: QColor, t: float) -> QColor:
         round(a.green() + (b.green() - a.green()) * t),
         round(a.blue() + (b.blue() - a.blue()) * t),
     )
+
+
+GROUP_HEADER_STYLESHEET = f"""
+QPushButton {{
+    border: none;
+    background: transparent;
+    padding: 6px 4px 2px 4px;
+    text-align: left;
+    color: {TEXT_MUTED};
+    font-size: 12px;
+    font-weight: 600;
+}}
+QPushButton:hover {{ color: {TEXT_PRIMARY}; }}
+"""
+
+
+INDENT_PER_LEVEL = 14  # px, per nesting level in the server list
+
+
+def _group_header_text(title: str, count: int, collapsed: bool) -> str:
+    arrow = "\u25B8" if collapsed else "\u25BE"  # ▸ collapsed, ▾ expanded
+    return f"{arrow}  {title}  ({count})"
+
+
+@dataclasses.dataclass
+class _ListEntry:
+    """One row of the server list: a group header or a profile."""
+
+    kind: str  # "header" | "profile"
+    ancestors: tuple[str, ...]  # keys of the group headers above this row
+    item: QListWidgetItem
+    key: str = ""  # header only
+    title: str = ""  # header only
+    count: int = 0  # header only: servers under it
+    button: QPushButton | None = None  # header only
+    profile: Profile | None = None  # profile only
+    matches: bool = True  # profile only: passes the search box
 
 
 TOGGLE_TRACK_OFF = "#2A2B31"
@@ -789,8 +827,27 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(stats_row)
 
+        list_tools_row = QHBoxLayout()
+        list_tools_row.setSpacing(8)
+        self.profile_search = QLineEdit()
+        self.profile_search.setPlaceholderText(t("profile_search_placeholder"))
+        self.profile_search.setClearButtonEnabled(True)
+        self.profile_search.textChanged.connect(self._apply_list_filter)
+        list_tools_row.addWidget(self.profile_search, 1)
+
+        self.collapse_all_btn = QPushButton(t("btn_collapse_all"))
+        self.collapse_all_btn.clicked.connect(lambda _checked=False: self._set_all_groups_collapsed(True))
+        list_tools_row.addWidget(self.collapse_all_btn)
+
+        self.expand_all_btn = QPushButton(t("btn_expand_all"))
+        self.expand_all_btn.clicked.connect(lambda _checked=False: self._set_all_groups_collapsed(False))
+        list_tools_row.addWidget(self.expand_all_btn)
+        layout.addLayout(list_tools_row)
+
         self.profile_list = QListWidget()
         self._row_radios: dict[str, QRadioButton] = {}
+        self._list_entries: list[_ListEntry] = []
+        self._list_flat = False
         layout.addWidget(self.profile_list, 1)
 
         footer_row = QHBoxLayout()
@@ -884,6 +941,16 @@ class MainWindow(QMainWindow):
         self.auto_connect_checkbox.toggled.connect(self._on_auto_connect_toggled)
         layout.addWidget(self.auto_connect_checkbox)
 
+        self.group_profiles_checkbox = QCheckBox(t("group_profiles_label"))
+        self.group_profiles_checkbox.setChecked(self.settings.group_profiles)
+        self.group_profiles_checkbox.toggled.connect(self._on_group_profiles_toggled)
+        layout.addWidget(self.group_profiles_checkbox)
+
+        self.group_by_source_checkbox = QCheckBox(t("group_by_source_label"))
+        self.group_by_source_checkbox.setChecked(self.settings.group_by_source)
+        self.group_by_source_checkbox.toggled.connect(self._on_group_by_source_toggled)
+        layout.addWidget(self.group_by_source_checkbox)
+
         dpr = self.devicePixelRatioF() or 1.0
 
         action_row = QHBoxLayout()
@@ -947,6 +1014,11 @@ class MainWindow(QMainWindow):
         self._update_kill_switch_hint()
         self.autostart_checkbox.setText(t("autostart_label"))
         self.auto_connect_checkbox.setText(t("auto_connect_label"))
+        self.group_profiles_checkbox.setText(t("group_profiles_label"))
+        self.group_by_source_checkbox.setText(t("group_by_source_label"))
+        self.profile_search.setPlaceholderText(t("profile_search_placeholder"))
+        self.collapse_all_btn.setText(t("btn_collapse_all"))
+        self.expand_all_btn.setText(t("btn_expand_all"))
         self.split_tunnel_btn.setText(f" {t('split_tunnel_btn')}")
         self.export_logs_btn.setText(f" {t('export_logs_btn')}")
 
@@ -1005,63 +1077,205 @@ class MainWindow(QMainWindow):
 
         self.profile_list.clear()
         self._row_radios = {}
+        self._list_entries = []
         # Fresh exclusive group each rebuild - QButtonGroup itself enforces
         # single-selection across rows, so unlike the old per-row checkboxes
         # this no longer needs manual "uncheck every other row" bookkeeping.
         self._profile_radio_group = QButtonGroup(self.profile_list)
         self._profile_radio_group.setExclusive(True)
 
-        for profile in self.profiles:
-            item = QListWidgetItem()
-            self.profile_list.addItem(item)
+        nodes = profile_groups.build_groups(
+            self.profiles,
+            by_name=self.settings.group_profiles,
+            by_source=self.settings.group_by_source,
+        )
+        self._list_flat = len(nodes) == 1 and nodes[0].kind == profile_groups.KIND_OTHER
+        self.collapse_all_btn.setVisible(not self._list_flat)
+        self.expand_all_btn.setVisible(not self._list_flat)
+        if not self._list_flat:
+            self._open_group_of_selected_profile(nodes)
+        self._render_nodes(nodes, ancestors=(), depth=0)
+        self._apply_list_filter()
 
-            row = QWidget()
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(4, 2, 4, 2)
+    def _open_group_of_selected_profile(self, nodes: list[profile_groups.ProfileGroup]) -> None:
+        """The selected profile must never be hidden inside a collapsed group."""
+        if not self.selected_profile_name:
+            return
+        path = profile_groups.ancestor_keys(nodes, self.selected_profile_name) or ()
+        if any(key in self.settings.collapsed_groups for key in path):
+            self.settings.collapsed_groups = [
+                key for key in self.settings.collapsed_groups if key not in path
+            ]
+            settings.save_settings(self.settings)
 
-            radio = QRadioButton()
-            radio.setChecked(profile.name == self.selected_profile_name)
-            radio.toggled.connect(
-                lambda checked, name=profile.name: self._on_profile_checked(name, checked)
-            )
-            self._profile_radio_group.addButton(radio)
-            row_layout.addWidget(radio)
+    def _render_nodes(
+        self,
+        nodes: list[profile_groups.ProfileGroup],
+        ancestors: tuple[str, ...],
+        depth: int,
+    ) -> None:
+        for node in nodes:
+            if self._list_flat:
+                for profile in node.profiles:
+                    self._add_profile_row(profile, (), 0)
+                continue
+            self._add_group_header(node, ancestors, depth)
+            child_ancestors = ancestors + (node.key,)
+            if node.children:
+                self._render_nodes(node.children, child_ancestors, depth + 1)
+            else:
+                for profile in node.profiles:
+                    self._add_profile_row(profile, child_ancestors, depth + 1)
 
-            label_text = f"{profile.name}  ({profile.host}:{profile.port})"
-            if profile.raw_config.strip():
-                label_text += "  [JSON]"
-            row_layout.addWidget(QLabel(label_text), 1)
+    def _group_title(self, node: profile_groups.ProfileGroup) -> str:
+        if node.kind == profile_groups.KIND_MANUAL:
+            return t("group_manual")
+        if node.kind == profile_groups.KIND_OTHER:
+            return t("group_other")
+        return node.title
 
-            menu_btn = QPushButton()
-            menu_btn.setStyleSheet(ICON_BUTTON_STYLESHEET)
-            menu_btn.setIcon(
-                QIcon(_draw_themed_icon("kebab_icon.svg", TEXT_MUTED, 20, self.devicePixelRatioF() or 1.0))
-            )
-            menu_btn.setIconSize(KEBAB_ICON_SIZE)
-            menu_btn.setFixedWidth(32)
-            row_menu = QMenu(menu_btn)
-            edit_json_action = row_menu.addAction(t("kebab_edit_json"))
-            edit_json_action.triggered.connect(
-                lambda _checked=False, name=profile.name: self._open_json_editor(name)
-            )
-            edit_profile_action = row_menu.addAction(t("kebab_edit_profile"))
-            edit_profile_action.triggered.connect(
-                lambda _checked=False, name=profile.name: self._edit_profile(name)
-            )
-            delete_action = row_menu.addAction(t("kebab_delete"))
-            delete_action.triggered.connect(
-                lambda _checked=False, name=profile.name: self._delete_profile(name)
-            )
-            # Show the menu manually instead of QPushButton.setMenu() - setMenu()
-            # draws its own dropdown-arrow indicator next to the text, which we don't want.
-            menu_btn.clicked.connect(
-                lambda _checked=False, b=menu_btn, m=row_menu: self._exec_button_menu(b, m)
-            )
-            row_layout.addWidget(menu_btn)
+    def _add_group_header(
+        self, node: profile_groups.ProfileGroup, ancestors: tuple[str, ...], depth: int
+    ) -> None:
+        title = self._group_title(node)
+        count = node.total
+        collapsed = node.key in self.settings.collapsed_groups
 
-            self._row_radios[profile.name] = radio
-            item.setSizeHint(row.sizeHint())
-            self.profile_list.setItemWidget(item, row)
+        button = QPushButton(_group_header_text(title, count, collapsed))
+        button.setFlat(True)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setStyleSheet(
+            GROUP_HEADER_STYLESHEET
+            + f"QPushButton {{ padding-left: {6 + INDENT_PER_LEVEL * depth}px; }}"
+        )
+        button.clicked.connect(lambda _checked=False, key=node.key: self._toggle_group(key))
+
+        item = QListWidgetItem()
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)  # headers are not selectable
+        self.profile_list.addItem(item)
+        item.setSizeHint(button.sizeHint())
+        self.profile_list.setItemWidget(item, button)
+
+        self._list_entries.append(
+            _ListEntry(
+                kind="header",
+                ancestors=ancestors,
+                item=item,
+                key=node.key,
+                title=title,
+                count=count,
+                button=button,
+            )
+        )
+
+    def _add_profile_row(
+        self, profile: Profile, ancestors: tuple[str, ...], depth: int
+    ) -> None:
+        item = QListWidgetItem()
+        self.profile_list.addItem(item)
+
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(4 + INDENT_PER_LEVEL * depth, 2, 4, 2)
+
+        radio = QRadioButton()
+        radio.setChecked(profile.name == self.selected_profile_name)
+        radio.toggled.connect(
+            lambda checked, name=profile.name: self._on_profile_checked(name, checked)
+        )
+        self._profile_radio_group.addButton(radio)
+        row_layout.addWidget(radio)
+
+        label_text = f"{profile.name}  ({profile.host}:{profile.port})"
+        if profile.raw_config.strip():
+            label_text += "  [JSON]"
+        row_layout.addWidget(QLabel(label_text), 1)
+
+        menu_btn = QPushButton()
+        menu_btn.setStyleSheet(ICON_BUTTON_STYLESHEET)
+        menu_btn.setIcon(
+            QIcon(_draw_themed_icon("kebab_icon.svg", TEXT_MUTED, 20, self.devicePixelRatioF() or 1.0))
+        )
+        menu_btn.setIconSize(KEBAB_ICON_SIZE)
+        menu_btn.setFixedWidth(32)
+        row_menu = QMenu(menu_btn)
+        edit_json_action = row_menu.addAction(t("kebab_edit_json"))
+        edit_json_action.triggered.connect(
+            lambda _checked=False, name=profile.name: self._open_json_editor(name)
+        )
+        edit_profile_action = row_menu.addAction(t("kebab_edit_profile"))
+        edit_profile_action.triggered.connect(
+            lambda _checked=False, name=profile.name: self._edit_profile(name)
+        )
+        delete_action = row_menu.addAction(t("kebab_delete"))
+        delete_action.triggered.connect(
+            lambda _checked=False, name=profile.name: self._delete_profile(name)
+        )
+        # Show the menu manually instead of QPushButton.setMenu() - setMenu()
+        # draws its own dropdown-arrow indicator next to the text, which we don't want.
+        menu_btn.clicked.connect(
+            lambda _checked=False, b=menu_btn, m=row_menu: self._exec_button_menu(b, m)
+        )
+        row_layout.addWidget(menu_btn)
+
+        self._row_radios[profile.name] = radio
+        item.setSizeHint(row.sizeHint())
+        self.profile_list.setItemWidget(item, row)
+
+        self._list_entries.append(
+            _ListEntry(kind="profile", ancestors=ancestors, item=item, profile=profile)
+        )
+
+    def _apply_list_filter(self, *_ignored) -> None:
+        """Single place that decides what the server list shows.
+
+        Without a search query: a row is hidden when any of its group headers is
+        collapsed. With a query: only matching servers show (by name or host),
+        their headers show too, and every header is open."""
+        query = self.profile_search.text().strip().casefold()
+        collapsed = set(self.settings.collapsed_groups)
+
+        shown_headers: set[str] = set()
+        for entry in self._list_entries:
+            if entry.kind != "profile":
+                continue
+            profile = entry.profile
+            entry.matches = not query or (
+                query in profile.name.casefold() or query in profile.host.casefold()
+            )
+            if entry.matches:
+                shown_headers.update(entry.ancestors)
+
+        for entry in self._list_entries:
+            if entry.kind == "profile":
+                if query:
+                    hidden = not entry.matches
+                else:
+                    hidden = any(key in collapsed for key in entry.ancestors)
+            else:
+                if query:
+                    hidden = entry.key not in shown_headers
+                else:
+                    hidden = any(key in collapsed for key in entry.ancestors)
+                is_collapsed = not query and entry.key in collapsed
+                entry.button.setText(_group_header_text(entry.title, entry.count, is_collapsed))
+            entry.item.setHidden(hidden)
+
+    def _toggle_group(self, key: str) -> None:
+        if key in self.settings.collapsed_groups:
+            self.settings.collapsed_groups.remove(key)
+        else:
+            self.settings.collapsed_groups.append(key)
+        settings.save_settings(self.settings)
+        self._apply_list_filter()
+
+    def _set_all_groups_collapsed(self, collapsed: bool) -> None:
+        if collapsed:
+            self.settings.collapsed_groups = [e.key for e in self._list_entries if e.kind == "header"]
+        else:
+            self.settings.collapsed_groups = []
+        settings.save_settings(self.settings)
+        self._apply_list_filter()
 
     def _on_profile_checked(self, name: str, checked: bool) -> None:
         # The radio group is exclusive, so a row becoming checked already means
@@ -1580,6 +1794,16 @@ class MainWindow(QMainWindow):
         )
         text = t(key)
         self.kill_switch_hint_label.setText(text)
+
+    def _on_group_profiles_toggled(self, checked: bool) -> None:
+        self.settings.group_profiles = checked
+        settings.save_settings(self.settings)
+        self._refresh_profile_list()
+
+    def _on_group_by_source_toggled(self, checked: bool) -> None:
+        self.settings.group_by_source = checked
+        settings.save_settings(self.settings)
+        self._refresh_profile_list()
 
     def _on_auto_connect_toggled(self, checked: bool) -> None:
         self.settings.auto_connect_on_launch = checked

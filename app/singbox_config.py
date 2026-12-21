@@ -30,6 +30,12 @@ _KNOWN_DOMAIN_BUNDLES: dict[str, tuple[str, ...]] = {
     "discord.com": ("discordapp.com", "discordapp.net", "discord.media"),
     "spotify.com": ("scdn.co",),
     "telegram.org": ("t.me", "telesco.pe"),
+    # Fandom/Wikia pages pull scripts, styles and images from wikia.nocookie.net
+    # and wikia.com. If the page itself goes direct and those go through the
+    # tunnel, Cloudflare's clearance cookie (bound to the client IP) no longer
+    # matches and the page loads half-broken - so they must all share a route.
+    "fandom.com": ("wikia.nocookie.net", "wikia.com"),
+    "wikia.com": ("wikia.nocookie.net", "fandom.com"),
 }
 
 
@@ -47,6 +53,35 @@ def _split_hosts(entries: list[str] | None) -> tuple[list[str], list[str]]:
         except ValueError:
             domains.append(entry)
     return domains, cidrs
+
+
+def _is_ip_or_network(value: str) -> bool:
+    try:
+        ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
+def normalize_domain(text: str) -> str:
+    """Turn what the user typed into a bare host for domain_suffix matching:
+    'https://Mortalkombat.Fandom.com/wiki/X' -> 'mortalkombat.fandom.com'.
+    IP addresses and subnets ('1.2.3.4', '10.0.0.0/8', '2001:db8::/32') are
+    returned as typed - the "/" and ":" in them are not a path or a port.
+    Returns '' when nothing usable is left."""
+    value = text.strip().lower()
+    if _is_ip_or_network(value):
+        return value
+    if "://" in value:
+        value = value.split("://", 1)[1]
+    value = value.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    value = value.rsplit("@", 1)[-1]  # drop user:password@
+    if value.startswith("["):  # [IPv6]:port inside a URL
+        return value[1:].split("]", 1)[0]
+    value = value.split(":", 1)[0]  # drop port
+    if value.startswith("*."):
+        value = value[2:]
+    return value.strip(".")
 
 
 def _expand_known_domains(domains: list[str]) -> list[str]:

@@ -23,6 +23,11 @@ class AppSettings:
     excluded_domains: list[str] = field(default_factory=list)
     split_tunnel_mode: str = "exclude"
     language: str = "ru"
+    # Keys (see profile_groups.ProfileGroup.key) of profile groups the user
+    # collapsed in the server list.
+    collapsed_groups: list[str] = field(default_factory=list)
+    group_profiles: bool = True  # group servers by a repeated part of their names
+    group_by_source: bool = True  # top-level groups per subscription
 
 
 def _settings_file():
