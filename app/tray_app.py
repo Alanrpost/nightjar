@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import html
 import subprocess
 import threading
 import time
@@ -14,6 +15,7 @@ from PySide6.QtCore import (
     QByteArray,
     QEasingCurve,
     QLibraryInfo,
+    QPointF,
     QRectF,
     QSize,
     QTimer,
@@ -63,7 +65,7 @@ from .stats import fetch_traffic, format_bytes, format_duration
 from .profile_parser import Profile, ProfileParseError, looks_like_profile_uri, parse_profile_uri
 
 APP_NAME = "Nightjar"
-APP_VERSION = "1.4.9"
+APP_VERSION = "1.4.10"
 
 STATUS_TICK_MS = 1000
 RECONNECT_DELAYS_MS = [3000, 6000, 12000, 24000, 30000]
@@ -415,6 +417,43 @@ QPushButton:hover {{ color: {TEXT_PRIMARY}; }}
 
 
 INDENT_PER_LEVEL = 14  # px, per nesting level in the server list
+GROUP_HEADER_PADDING_TOP = 6  # px, matches GROUP_HEADER_STYLESHEET
+GROUP_HEADER_PADDING_BOTTOM = 2
+
+
+class GroupHeaderButton(QPushButton):
+    """A group header ("▾  Germany  (7)") that can show a colored dot right
+    after its text: the dot means the connected server is inside, so a
+    collapsed group still tells where the session is."""
+
+    def __init__(self, text: str, padding_left: int) -> None:
+        super().__init__(text)
+        self._padding_left = padding_left
+        self._dot_color: QColor | None = None
+
+    def set_dot(self, color: str | None) -> None:
+        new = QColor(color) if color else None
+        if new != self._dot_color:
+            self._dot_color = new
+            self.update()
+
+    def has_dot(self) -> bool:
+        return self._dot_color is not None
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().paintEvent(event)
+        if self._dot_color is None:
+            return
+        text_width = self.fontMetrics().horizontalAdvance(self.text())
+        radius = SESSION_DOT_SIZE / 2
+        x = self._padding_left + text_width + 8 + radius
+        y = (GROUP_HEADER_PADDING_TOP + self.height() - GROUP_HEADER_PADDING_BOTTOM) / 2
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._dot_color)
+        painter.drawEllipse(QPointF(x, y), radius, radius)
+        painter.end()
 
 # The selected server is marked by a soft fill and a bold name (no radio
 # buttons: a click on the row selects it).
@@ -443,7 +482,7 @@ class _ListEntry:
     key: str = ""  # header only
     title: str = ""  # header only
     count: int = 0  # header only: servers under it
-    button: QPushButton | None = None  # header only
+    button: GroupHeaderButton | None = None  # header only
     profile: Profile | None = None  # profile only
     matches: bool = True  # profile only: passes the search box
     label: QLabel | None = None  # profile only: the server name, bold when selected
@@ -839,7 +878,21 @@ class MainWindow(QMainWindow):
         self.status_text = QLabel(t("status_idle"))
         self.status_text.setStyleSheet("font-size: 14px; font-weight: 600;")
         self.status_text.setWordWrap(True)
+        self.status_text.setTextFormat(Qt.TextFormat.RichText)
+        # The server name in "Connected (name)" is a link that reveals the
+        # server in the list (see _reveal_session_profile).
+        self.status_text.linkActivated.connect(lambda _href: self._reveal_session_profile())
         header_row.addWidget(self.status_text, 1)
+
+        # One click to turn the VPN off, without hunting for the server's row.
+        self.disconnect_btn = QPushButton(t("btn_disconnect"))
+        self.disconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.disconnect_btn.clicked.connect(self.disconnect)
+        self.disconnect_btn.setVisible(False)
+        header_row.addWidget(self.disconnect_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        # Same height with or without the button, so the list doesn't jump
+        # on connect / disconnect.
+        self.status_text.setMinimumHeight(self.disconnect_btn.sizeHint().height())
 
         # The connect switch is not up here: it appears in the selected
         # server's row (see _place_row_toggle).
@@ -1063,6 +1116,7 @@ class MainWindow(QMainWindow):
         self.group_by_source_checkbox.setText(t("group_by_source_label"))
         self.profile_search.setPlaceholderText(t("profile_search_placeholder"))
         self.collapse_all_btn.setText(t("btn_collapse_all"))
+        self.disconnect_btn.setText(t("btn_disconnect"))
         self.expand_all_btn.setText(t("btn_expand_all"))
         self.split_tunnel_btn.setText(f" {t('split_tunnel_btn')}")
         self.export_logs_btn.setText(f" {t('export_logs_btn')}")
@@ -1164,6 +1218,27 @@ class MainWindow(QMainWindow):
                 )
                 return
 
+    def _reveal_session_profile(self) -> None:
+        """Select the server the session runs on, open its groups and scroll
+        to it (the server name in the status line is a link to this)."""
+        name = self._session_profile_name
+        entry = next(
+            (e for e in self._list_entries if e.kind == "profile" and e.profile.name == name),
+            None,
+        )
+        if entry is None:
+            return
+        if self.profile_search.text():
+            self.profile_search.clear()  # the search might be hiding it
+        if any(key in self.settings.collapsed_groups for key in entry.ancestors):
+            self.settings.collapsed_groups = [
+                key for key in self.settings.collapsed_groups if key not in entry.ancestors
+            ]
+            settings.save_settings(self.settings)
+            self._apply_list_filter()
+        self.selected_profile_name = name
+        self._sync_list_selection()
+
     def _on_list_selection_changed(self) -> None:
         items = self.profile_list.selectedItems()
         if not items:
@@ -1227,8 +1302,17 @@ class MainWindow(QMainWindow):
         color (green connected, yellow connecting...), so it stays findable
         after another server is selected."""
         color, tooltip, _disconnect_action, on = self._toggle_state
+        session_groups: set[str] = set()
+        if on:
+            for entry in self._list_entries:
+                if entry.kind == "profile" and entry.profile.name == self._session_profile_name:
+                    session_groups = set(entry.ancestors)
+                    break
         for entry in self._list_entries:
-            if entry.kind != "profile" or entry.dot is None:
+            if entry.kind == "header":
+                entry.button.set_dot(color if entry.key in session_groups else None)
+                continue
+            if entry.dot is None:
                 continue
             lit = on and entry.profile.name == self._session_profile_name
             if lit:
@@ -1282,12 +1366,12 @@ class MainWindow(QMainWindow):
         count = node.total
         collapsed = node.key in self.settings.collapsed_groups
 
-        button = QPushButton(_group_header_text(title, count, collapsed))
+        padding_left = 6 + INDENT_PER_LEVEL * depth
+        button = GroupHeaderButton(_group_header_text(title, count, collapsed), padding_left)
         button.setFlat(True)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setStyleSheet(
-            GROUP_HEADER_STYLESHEET
-            + f"QPushButton {{ padding-left: {6 + INDENT_PER_LEVEL * depth}px; }}"
+            GROUP_HEADER_STYLESHEET + f"QPushButton {{ padding-left: {padding_left}px; }}"
         )
         button.clicked.connect(lambda _checked=False, key=node.key: self._toggle_group(key))
 
@@ -2043,6 +2127,21 @@ class MainWindow(QMainWindow):
         self._toggle_state = (color, tooltip, disconnect_action, on)
         self._apply_row_toggle_state()
 
+    def _set_status_text(self, message: str, link_name: str | None = None) -> None:
+        """The status line is rich text (for the server-name link), so every
+        message is escaped; link_name, if given, becomes the link."""
+        text = html.escape(message)
+        if link_name:
+            link = (
+                f'<a href="reveal" style="color: {TEXT_PRIMARY}; text-decoration: underline;">'
+                f"{html.escape(link_name)}</a>"
+            )
+            text = text.replace(html.escape(link_name), link, 1)
+            self.status_text.setToolTip(t("status_reveal_tooltip"))
+        else:
+            self.status_text.setToolTip("")
+        self.status_text.setText(text)
+
     def _set_status(
         self,
         connected: bool,
@@ -2054,33 +2153,33 @@ class MainWindow(QMainWindow):
 
         if connecting:
             message = t("status_connecting")
-            self.status_text.setText(message)
+            self._set_status_text(message)
             self.tray.setIcon(self.icon_connecting)
             self.tray.setToolTip(t("tray_tooltip_connecting", app=APP_NAME))
             self._update_toggle_button(CONNECTING, message, disconnect_action=False, on=True)
         elif kill_switch:
             message = t("status_killswitch")
-            self.status_text.setText(message)
+            self._set_status_text(message)
             self.tray.setIcon(self.icon_error)
             self.tray.setToolTip(t("tray_tooltip_killswitch", app=APP_NAME))
             self._update_toggle_button(WARNING, message, disconnect_action=True, on=True)
         elif error:
             retrying = self.pending_reconnect_profile_name is not None
             message = t("status_error") + (t("status_error_retry_suffix") if retrying else "")
-            self.status_text.setText(message)
+            self._set_status_text(message)
             self.tray.setIcon(self.icon_error)
             self.tray.setToolTip(t("tray_tooltip_error", app=APP_NAME))
             self._update_toggle_button(ERROR, message, disconnect_action=retrying, on=retrying)
         elif connected:
             message = t("status_connected", name=self.active_profile_name)
-            self.status_text.setText(message)
+            self._set_status_text(message, link_name=self.active_profile_name)
             self.tray.setIcon(self.icon_connected)
             self.tray.setToolTip(
                 t("tray_tooltip_connected", app=APP_NAME, name=self.active_profile_name)
             )
             self._update_toggle_button(CONNECTED, message, disconnect_action=True, on=True)
         else:
-            self.status_text.setText(t("status_idle"))
+            self._set_status_text(t("status_idle"))
             self.tray.setIcon(self.icon_disconnected)
             self.tray.setToolTip(t("tray_tooltip_disconnected", app=APP_NAME))
             self._update_toggle_button(
@@ -2095,6 +2194,7 @@ class MainWindow(QMainWindow):
         )
         self.tray_connect_action.setVisible(not show_disconnect)
         self.tray_disconnect_action.setVisible(show_disconnect)
+        self.disconnect_btn.setVisible(show_disconnect)
 
         if connected:
             if self._last_ip_country is not None:

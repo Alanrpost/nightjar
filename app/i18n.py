@@ -56,6 +56,10 @@ _STRINGS: dict[str, dict[str, str]] = {
     },
     "profile_search_placeholder": {"ru": "Поиск серверов", "en": "Search servers"},
     "btn_collapse_all": {"ru": "Свернуть все", "en": "Collapse all"},
+    "btn_disconnect": {"ru": "Отключить", "en": "Disconnect"},
+    "status_reveal_tooltip": {
+        "ru": "Показать сервер в списке", "en": "Show the server in the list",
+    },
     "btn_expand_all": {"ru": "Развернуть все", "en": "Expand all"},
     "group_profiles_label": {
         "ru": "Группировать серверы по названию", "en": "Group servers by name",
